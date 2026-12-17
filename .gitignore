@@ -62,3 +62,6 @@ Thumbs.db
 *.zip
 *.msi
 *.dmg
+
+# Local security-review tooling (scanners, reports, PoCs) - never committed
+sectools/
