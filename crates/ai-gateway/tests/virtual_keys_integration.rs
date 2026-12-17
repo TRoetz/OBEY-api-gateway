@@ -127,6 +127,7 @@ fn test_config(mock_uri: &str, enforcement: EnforcementMode, db_path: String) ->
             memory: None,
         }],
         model_groups: vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,

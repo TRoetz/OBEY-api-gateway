@@ -133,6 +133,7 @@ fn base_config(enforcement: EnforcementMode) -> Config {
         }],
         model_groups: vec![
             ModelGroup {
+                load_balancing: None,
                 name: CAP_GROUP.to_string(),
                 version_fallback_enabled: false,
                 compression: None,
@@ -145,6 +146,7 @@ fn base_config(enforcement: EnforcementMode) -> Config {
                 ],
             },
             ModelGroup {
+                load_balancing: None,
                 name: PLAIN_GROUP.to_string(),
                 version_fallback_enabled: false,
                 compression: None,

@@ -12511,6 +12511,29 @@ mod tests {
  upstream_stream_metadata, MemoryMode, RelayLineAction, RelayOutcome, RequestCompleteGuard,
  RequestLogContext, ValidationResponseStatus,
  };
+
+    // --- F-002: fine-tuning suffix injection guard ---
+
+    #[test]
+    fn fine_tuning_suffix_guard_accepts_handler_shapes() {
+        assert!(super::is_safe_fine_tuning_suffix(""));
+        assert!(super::is_safe_fine_tuning_suffix("/ftjob-abc123"));
+        assert!(super::is_safe_fine_tuning_suffix("/ftjob-abc_1-x/cancel"));
+        assert!(super::is_safe_fine_tuning_suffix("/ftjob-abc123/events"));
+    }
+
+    #[test]
+    fn fine_tuning_suffix_guard_rejects_decoded_injections() {
+        // What axum's percent-decoding hands the handler for hostile ids.
+        assert!(!super::is_safe_fine_tuning_suffix("/ftjob-abc?x-debug=1")); // %3F
+        assert!(!super::is_safe_fine_tuning_suffix("/ftjob-abc#ignored")); // %23
+        assert!(!super::is_safe_fine_tuning_suffix("//../../chat/completions")); // %2F..%2F
+        assert!(!super::is_safe_fine_tuning_suffix("/ftjob-abc/cancel/extra"));
+        assert!(!super::is_safe_fine_tuning_suffix("/ftjob-abc/delete"));
+        assert!(!super::is_safe_fine_tuning_suffix("ftjob-abc")); // no leading slash
+        assert!(!super::is_safe_fine_tuning_suffix("/"));
+        assert!(!super::is_safe_fine_tuning_suffix("/./etc/passwd"));
+    }
     use crate::compression::{stats::CompressionStats, CompressionLevel};
     use crate::config::StreamingConfig;
     use crate::error::{AggregatedError, GatewayError, ProviderAttempt};
@@ -17147,6 +17170,35 @@ fn fine_tuning_unsupported() -> Response {
         .into_response()
 }
 
+/// Returns true only for the suffix shapes the fine-tuning handlers build:
+/// `""`, `/{id}`, `/{id}/cancel`, `/{id}/events`, where `id` is restricted to
+/// `[A-Za-z0-9_-]+`. The suffix is interpolated raw into the upstream request
+/// URL and axum percent-decodes the captured route id, so anything else (a
+/// decoded `?`, `#`, `/`, `.` or `%`) would let a client inject into the
+/// upstream request line (F-002).
+fn is_safe_fine_tuning_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    let mut parts = suffix.split('/');
+    if parts.next() != Some("") {
+        return false;
+    }
+    let id = parts.next().unwrap_or("");
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some("cancel") | Some("events") => parts.next().is_none(),
+        _ => false,
+    }
+}
+
 /// Proxy a fine-tuning request to the OpenAI-compatible provider. Returns the
 /// structured unsupported-feature response only when capability selection
 /// fails (no OpenAI-compatible provider configured).
@@ -17156,6 +17208,21 @@ async fn fine_tuning_proxy(
     path_suffix: &str,
     body: Option<Vec<u8>>,
 ) -> Response {
+    // F-002: refuse percent-decoded injections before the suffix reaches the
+    // upstream URL builder (openai_compatible interpolates it raw).
+    if !is_safe_fine_tuning_suffix(path_suffix) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "Invalid fine-tuning identifier",
+                    "type": "invalid_request_error",
+                    "code": "invalid_fine_tuning_id"
+                }
+            })),
+        )
+            .into_response();
+    }
     match state
         .router
         .route_fine_tuning_pass_through(method, path_suffix, body)

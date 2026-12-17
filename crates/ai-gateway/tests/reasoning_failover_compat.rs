@@ -184,6 +184,7 @@ fn reasoning_model(
 
 fn group(name: &str, models: Vec<ProviderModel>) -> ModelGroup {
     ModelGroup {
+        load_balancing: None,
         name: name.to_string(),
         version_fallback_enabled: false,
         compression: None,

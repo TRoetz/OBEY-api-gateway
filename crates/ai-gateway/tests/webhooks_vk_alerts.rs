@@ -406,6 +406,7 @@ async fn rig<'a>(
     let mut config = isolated_config(db_dir.path());
     config.providers = vec![provider(&upstream.uri())];
     config.model_groups = vec![ModelGroup {
+        load_balancing: None,
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,

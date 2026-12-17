@@ -265,6 +265,7 @@ async fn cost_attributed_request_persists_spend_to_store() {
     // No budget configured — spend-only row must still be persisted.
     config.providers = vec![provider_with_budget(&upstream.uri(), None)];
     config.model_groups = vec![ModelGroup {
+        load_balancing: None,
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -322,6 +323,7 @@ async fn provider_budget_window_resets_lazily() {
         }),
     )];
     config.model_groups = vec![ModelGroup {
+        load_balancing: None,
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -415,6 +417,7 @@ async fn manual_policy_never_rolls_over() {
         }),
     )];
     config.model_groups = vec![ModelGroup {
+        load_balancing: None,
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,

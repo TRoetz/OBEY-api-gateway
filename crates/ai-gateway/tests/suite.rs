@@ -20,6 +20,7 @@ mod common;
 
 mod admin_budget_reset;
 mod admin_codex_test_connection;
+mod admin_host_validation;
 mod anthropic_front_door_roundtrip;
 mod anthropic_front_door_streaming;
 mod anthropic_translation_property;
@@ -52,6 +53,7 @@ mod integration;
 mod jev_classifier_integration;
 mod jev_performance;
 mod laya_classifier_integration;
+mod load_balancing;
 mod loop_detection_admin;
 mod loop_detection_config;
 mod loop_detection_enforcement;

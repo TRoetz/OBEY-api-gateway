@@ -8,6 +8,7 @@
 //! Backing storage is a lock-free [`DashMap`] mirroring the existing circuit
 //! breaker and rate-limiter patterns.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -51,7 +52,7 @@ pub struct ProviderStickyEntry {
 /// Prefix-to-provider affinity map with TTL-based expiration.
 pub struct StickyCache {
     map: DashMap<u64, ProviderStickyEntry>,
-    ttl: Duration,
+    ttl: AtomicU64,
 }
 
 impl StickyCache {
@@ -59,7 +60,7 @@ impl StickyCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             map: DashMap::new(),
-            ttl,
+            ttl: AtomicU64::new(ttl.as_nanos() as u64),
         }
     }
 
@@ -95,7 +96,7 @@ impl StickyCache {
         model_id: String,
         usage: Option<CacheUsage>,
     ) {
-        let expires_at = Instant::now() + self.ttl;
+        let expires_at = Instant::now() + Duration::from_nanos(self.ttl.load(Ordering::Relaxed));
         self.map.insert(
             hash,
             ProviderStickyEntry {
@@ -134,10 +135,24 @@ impl StickyCache {
                 entry.provider_id = provider_id.clone();
                 entry.model_id = model_id.clone();
                 entry.last_success_usage = usage;
-                entry.expires_at = Instant::now() + self.ttl;
+                entry.expires_at = Instant::now() + Duration::from_nanos(self.ttl.load(Ordering::Relaxed));
             }
         });
         repinned_from
+    }
+
+    /// The configured TTL: the monotonic deadline offset new pins receive.
+    pub fn ttl(&self) -> Duration {
+        Duration::from_nanos(self.ttl.load(Ordering::Relaxed))
+    }
+
+    /// Replace the TTL in place (ADR 0004): config hot-reload re-derives
+    /// whether prefix pinning is live (any model group with load balancing
+    /// enabled counts) without rebuilding the router. Existing entries keep
+    /// their old deadlines; new and refreshed pins use the new TTL.
+    pub fn set_ttl(&self, ttl: Duration) {
+        self.ttl
+            .store(ttl.as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// Sweeps the whole map, removing every entry whose TTL has elapsed.

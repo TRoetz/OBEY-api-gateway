@@ -299,6 +299,7 @@ mod disabled_providers_config_tests {
                 max_rate_limit_cooldown_seconds: None,
             }],
             model_groups: vec![ModelGroup {
+                load_balancing: None,
                 name: "default".to_string(),
                 version_fallback_enabled: false,
                 compression: None,

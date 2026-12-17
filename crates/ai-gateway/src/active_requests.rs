@@ -494,6 +494,22 @@ impl ActiveRequestRegistry {
         list
     }
 
+    /// In-flight request count per target provider, for load-aware routing
+    /// (ADR 0004). Requests that have not dispatched to a provider yet
+    /// (`provider == None`) are not counted. One pass over the registry.
+    pub fn in_flight_by_provider(&self) -> std::collections::HashMap<String, usize> {
+        let mut counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for entry in self.entries.iter() {
+            if let Ok(info) = entry.value().0.lock() {
+                if let Some(provider) = &info.provider {
+                    *counts.entry(provider.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    }
+
     /// Drop entries older than `max_age`, used as a safety net against leaked registrations.
     pub fn sweep_stale(&self, max_age: Duration) {
         let max_ms = max_age.as_millis() as i64;

@@ -180,6 +180,7 @@ impl ProviderSelectionFixture {
             .collect();
 
         ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -579,6 +580,7 @@ async fn provider_order_matches_reference_policy_fixed_scenarios() {
         }
 
         let model_group = ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: scenario.version_fallback,
             compression: None,
@@ -661,6 +663,7 @@ async fn provider_order_matches_reference_policy_generated_scenarios() {
 
         let version_fallback = round % 2 == 0;
         let model_group = ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: version_fallback,
             compression: None,
@@ -735,6 +738,7 @@ fn test_config() -> Config {
             max_rate_limit_cooldown_seconds: None,
         }],
  model_groups: vec![ModelGroup {
+ load_balancing: None,
  name: "test-group".to_string(),
  version_fallback_enabled: false,
  compression: None,
@@ -1550,6 +1554,7 @@ fn build_cardinality_scenario(scenario: &CardinalityScenario) -> (Arc<RwLock<Con
                 })
                 .collect();
             ModelGroup {
+                load_balancing: None,
                 name: format!("group-{}", g),
                 version_fallback_enabled: false,
                 compression: None,

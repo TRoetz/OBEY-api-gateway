@@ -533,6 +533,30 @@ async fn fine_tuning_proxies_to_openai_compatible_provider() {
 }
 
 #[tokio::test]
+async fn fine_tuning_rejects_injected_path_suffix() {
+    // F-002: percent-decoded route captures must not reach the upstream
+    // request line. Smuggled query/fragment/path separators in the
+    // fine-tuning id are rejected with 400 before any provider call — the
+    // upstream here is deliberately unroutable to prove the rejection
+    // happens before dispatch.
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = TestServer::test_config(&temp);
+    config.providers[0].base_url = Some("http://127.0.0.1:9".to_string()); // discard port
+    let server = GatewayServer::new(config, None).await.unwrap();
+
+    for (method, uri) in [
+        ("GET", "/v1/fine_tuning/jobs/ftjob-abc%3Fx-debug=1"), // decoded: ?x-debug=1
+        ("GET", "/v1/fine_tuning/jobs/ftjob-abc%23ignored"),   // decoded: #ignored
+        ("GET", "/v1/fine_tuning/jobs/%2F..%2F..%2Fchat%2Fcompletions"), // decoded: /../../chat/completions
+        ("POST", "/v1/fine_tuning/jobs/ftjob-abc%3Fx=1/cancel"),
+    ] {
+        let (status, error) = request(server.build_router(), method, uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "uri {uri} should be refused");
+        assert_eq!(error["error"]["code"], "invalid_fine_tuning_id");
+    }
+}
+
+#[tokio::test]
 async fn fine_tuning_returns_structured_unsupported_feature() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = TestServer::test_config(&temp);

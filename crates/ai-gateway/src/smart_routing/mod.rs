@@ -1286,6 +1286,7 @@ mod tests {
 
     fn group(models: Vec<ProviderModel>) -> ModelGroup {
         ModelGroup {
+            load_balancing: None,
             name: "group".to_string(),
             version_fallback_enabled: false,
             compression: None,

@@ -1046,6 +1046,7 @@ mod tests {
         let controller = BudgetController::load(directory.path().join("budget.json")).unwrap();
         let request = request();
         let group = ModelGroup {
+            load_balancing: None,
             name: "group".to_owned(),
             version_fallback_enabled: false,
             compression: None,

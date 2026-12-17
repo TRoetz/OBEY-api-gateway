@@ -54,6 +54,13 @@ expected: String,
     MissingBedrockRegion(String),
 
     #[error(
+        "Bedrock provider '{provider}' has an invalid region '{value}': a region must be 1-64 \
+         characters of [a-zA-Z0-9-] (URL punctuation such as dots, slashes, '#' or '?' would \
+         redirect the bedrock-mantle endpoint hostname)"
+    )]
+    InvalidBedrockRegion { provider: String, value: String },
+
+    #[error(
         "Codex field '{field}' is only valid on oauth+openai providers (provider: '{provider}')"
     )]
     InvalidCodexField { provider: String, field: String },
@@ -712,6 +719,24 @@ impl Config {
             if provider.provider_type == "bedrock" {
                 if provider.region.is_none() {
                     errors.push(ValidationError::MissingBedrockRegion(provider.name.clone()));
+                } else if let Some(region) = provider.region.as_deref() {
+                    // F-003: `region` is interpolated into the bedrock-mantle
+                    // endpoint hostname (`bedrock-mantle.{region}.api.aws`) and
+                    // the dispatch path carries no SSRF guard for it. URL
+                    // punctuation would redirect the endpoint — and the provider
+                    // API key — to an attacker-chosen host, so restrict the
+                    // region to the AWS region alphabet.
+                    let valid = !region.is_empty()
+                        && region.len() <= 64
+                        && region
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-');
+                    if !valid {
+                        errors.push(ValidationError::InvalidBedrockRegion {
+                            provider: provider.name.clone(),
+                            value: region.to_string(),
+                        });
+                    }
                 }
 
                 if !provider.has_api_key_configured() {
@@ -1021,6 +1046,23 @@ errors.push(ValidationError::Raw(msg));
  expected: "a positive integer".to_string(),
  });
  }
+
+        // Load-balancing weights (ADR 0004): a non-finite or non-positive
+        // weight would poison the effective-load comparator.
+        if let Some(lb) = &group.load_balancing {
+            for (provider, weight) in &lb.weights {
+                if !weight.is_finite() || *weight <= 0.0 {
+                    errors.push(ValidationError::InvalidValue {
+                        field: format!(
+                            "model_groups.{}.load_balancing.weights.{}",
+                            group.name, provider
+                        ),
+                        value: weight.to_string(),
+                        expected: "a finite number greater than 0".to_string(),
+                    });
+                }
+            }
+        }
 
  if group.models.is_empty() {
  errors.push(ValidationError::EmptyModelGroup(group.name.clone()));
@@ -1772,6 +1814,7 @@ mod property_tests {
                 max_rate_limit_cooldown_seconds: None,
             }],
  model_groups: vec![ModelGroup {
+ load_balancing: None,
  name: "test-group".to_string(),
  version_fallback_enabled: false,
  compression: None,
@@ -3989,6 +4032,56 @@ model_groups:
             "Bedrock provider with region should be accepted: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_bedrock_provider_with_hostile_region_rejected() {
+        // F-003: `region` is interpolated into the bedrock-mantle endpoint
+        // hostname (`bedrock-mantle.{region}.api.aws`); URL punctuation would
+        // redirect the endpoint — and the provider API key — to an attacker
+        // host, so it must never pass validation.
+        let long = "a".repeat(65);
+        for region in [
+            "attacker.example.com#", // fragment truncates .api.aws/v1
+            "us-east-1#evil",
+            "us-east-1/../../chat", // path escape
+            "us-east-1?x=1",        // query injection
+            "us.east.1",            // dots split the hostname
+            "us_east_1",            // underscore invalid in DNS labels
+            "",                     // empty
+            long.as_str(),          // over the length cap
+        ] {
+            let mut config = minimal_valid_config();
+            config.providers[0].provider_type = "bedrock".to_string();
+            config.providers[0].region = Some(region.to_string());
+
+            let result = config.validate();
+            assert!(
+                result.is_err(),
+                "hostile bedrock region {region:?} should be rejected"
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::InvalidBedrockRegion { .. })),
+                "should contain InvalidBedrockRegion error for {region:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bedrock_provider_with_valid_region_variants_accepted() {
+        for region in ["us-east-1", "us-gov-west-1", "cn-north-1", "US-EAST-1", "eu-central-2"] {
+            let mut config = minimal_valid_config();
+            config.providers[0].provider_type = "bedrock".to_string();
+            config.providers[0].region = Some(region.to_string());
+
+            assert!(
+                config.validate().is_ok(),
+                "valid bedrock region {region:?} should be accepted"
+            );
+        }
     }
 
     #[test]

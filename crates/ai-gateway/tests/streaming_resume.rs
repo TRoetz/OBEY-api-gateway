@@ -83,6 +83,7 @@ fn test_config() -> Config {
             max_rate_limit_cooldown_seconds: None,
         }],
         model_groups: vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,

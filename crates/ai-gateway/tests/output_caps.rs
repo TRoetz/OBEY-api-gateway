@@ -128,6 +128,7 @@ fn test_config(
         cors: CorsConfig::default(),
         providers: vec![provider],
         model_groups: vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,

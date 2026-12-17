@@ -182,6 +182,7 @@ fn plain_config(upstream_uri: &str, db_dir: &std::path::Path) -> Config {
     let mut config = isolated_config(db_dir);
     config.providers = vec![provider(upstream_uri)];
     config.model_groups = vec![ModelGroup {
+        load_balancing: None,
         name: "budget-group".to_string(),
         version_fallback_enabled: false,
         compression: None,

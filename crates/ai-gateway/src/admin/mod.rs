@@ -196,6 +196,28 @@ pub(crate) async fn admin_auth_middleware(
     // credentials. Every other mode passes through (bind-address-based
     // decision — `server.host`, no ConnectInfo plumbing).
     let mode = auth_policy::resolve_admin_security_mode(&config);
+
+    // F-001 (DNS rebinding): `LoopbackOpen` serves the panel with no
+    // credentials to anything that can reach the loopback port — including
+    // a browser page that rebound its own domain to 127.0.0.1 and now talks
+    // to the gateway same-origin, carrying the rebinding domain as Host.
+    // Every legitimate loopback client addresses the gateway as 127.0.0.0/8,
+    // `localhost` or `[::1]`; refuse any other Host header.
+    if mode == AdminSecurityMode::LoopbackOpen
+        && !is_loopback_host_header(request.headers().get(header::HOST))
+    {
+        tracing::warn!(
+            host = request
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("<invalid>"),
+            "admin request refused: non-loopback Host header (DNS-rebinding defense)"
+        );
+        drop(config);
+        return forbidden_host_response();
+    }
+
     if mode != AdminSecurityMode::Authenticated {
         drop(config);
         return next.run(request).await;
@@ -288,6 +310,66 @@ fn unauthorized_response() -> Response {
         .unwrap_or_default(),
     )
         .into_response()
+}
+
+/// Build a 403 response for admin requests whose Host header fails the
+/// loopback check in `LoopbackOpen` mode (F-001 DNS-rebinding defense).
+fn forbidden_host_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_string(&json!({
+            "error": {
+                "message": "Host header not accepted by the loopback-open admin panel",
+                "type": "forbidden_host"
+            }
+        }))
+        .unwrap_or_default(),
+    )
+        .into_response()
+}
+
+/// Returns true when a request `Host` header addresses this machine only:
+/// the IPv4 loopback block 127.0.0.0/8 (parsed, not prefix-matched),
+/// `localhost` (case-insensitive), or the IPv6 loopback (`[::1]`/`::1`),
+/// each with an optional numeric `:port` suffix. Request-side mirror of
+/// `auth_policy::is_loopback_bind` (F-001). A missing Host header returns
+/// true: HTTP/1.0-style and in-process requests carry none, and a browser
+/// rebinding attack always sends one.
+fn is_loopback_host_header(value: Option<&header::HeaderValue>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let host = strip_host_port(value).to_ascii_lowercase();
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|addr| addr.is_loopback())
+}
+
+/// Split a Host header value into its host component, dropping an optional
+/// numeric `:port` suffix. Bracketed IPv6 forms (`[::1]`, `[::1]:8080`)
+/// return the inner address without brackets.
+fn strip_host_port(value: &str) -> &str {
+    if let Some(rest) = value.strip_prefix('[') {
+        return rest.split_once(']').map_or(value, |(inner, _)| inner);
+    }
+    if value.starts_with(':') {
+        // Unbracketed IPv6 (e.g. "::1"): no reliable port suffix to strip.
+        return value;
+    }
+    match value.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => value,
+    }
 }
 
 /// Constant-time byte comparison to prevent timing attacks on credential checks.
@@ -4175,6 +4257,7 @@ mod tests {
             prop::collection::vec(arb_provider_model(provider_name), 1..=3),
         )
  .prop_map(|(name, vf, models)| ModelGroup {
+ load_balancing: None,
  name,
  version_fallback_enabled: vf,
  compression: None,
@@ -4932,6 +5015,7 @@ retry:
                 max_rate_limit_cooldown_seconds: None,
             }],
             model_groups: vec![ModelGroup {
+                load_balancing: None,
                 name: "test-group".to_string(),
                 version_fallback_enabled: false,
                 compression: None,
@@ -8331,4 +8415,63 @@ fn updates_apply_status_mapping_failed_is_bad_gateway() {
         StatusCode::OK
     );
 }
+
+    // --- F-001: DNS-rebinding Host-header guard ---
+
+    #[test]
+    fn loopback_host_header_accepts_machine_local_hosts() {
+        let hv = |v: &str| axum::http::HeaderValue::from_str(v).ok();
+        // Missing Host: HTTP/1.0-style and in-process requests are allowed;
+        // a browser rebinding attack always sends one.
+        assert!(is_loopback_host_header(None));
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:18080",
+            "127.0.2.5:80", // whole 127.0.0.0/8 block
+            "localhost",
+            "LOCALHOST:18080",
+            "[::1]",
+            "[::1]:443",
+            "::1",
+        ] {
+            assert!(
+                is_loopback_host_header(hv(host).as_ref()),
+                "{host} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_host_header_rejects_rebinding_hosts() {
+        let hv = |v: &str| axum::http::HeaderValue::from_str(v).ok();
+        for host in [
+            "attacker.example.com",
+            "attacker.example.com:18080",
+            "evil.test",
+            "169.254.169.254",
+            "10.0.0.5:8080",
+            "localhost.attacker.com",
+            "127.1", // not a full IPv4 form
+            "127.0.0.1.evil.com",
+        ] {
+            assert!(
+                !is_loopback_host_header(hv(host).as_ref()),
+                "{host} should be rejected"
+            );
+        }
+        // Malformed (non-UTF8) header values are rejected.
+        let bad = axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap();
+        assert!(!is_loopback_host_header(Some(&bad)));
+    }
+
+    #[test]
+    fn strip_host_port_splits_optional_numeric_port() {
+        assert_eq!(strip_host_port("127.0.0.1:8080"), "127.0.0.1");
+        assert_eq!(strip_host_port("localhost:1"), "localhost");
+        assert_eq!(strip_host_port("127.0.0.1"), "127.0.0.1");
+        assert_eq!(strip_host_port("[::1]:443"), "::1");
+        assert_eq!(strip_host_port("[::1]"), "::1");
+        // Non-numeric "port" is part of the host (and fails the loopback check).
+        assert_eq!(strip_host_port("127.0.0.1:abc"), "127.0.0.1:abc");
+    }
 }

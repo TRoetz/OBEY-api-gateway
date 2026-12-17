@@ -1113,6 +1113,22 @@ pub struct ProviderBudgetConfig {
     pub alert_threshold_percent: Option<u8>,
 }
 
+/// Per-model-group load-balancing settings (ADR 0004: load-aware sticky
+/// routing).
+///
+/// When `enabled`, candidate ordering inside the group becomes load-aware:
+/// a request avoids providers with more in-flight work (scaled by
+/// `weights`) unless a healthy sticky pin holds the conversation to one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoadBalancingConfig {
+    /// Opt in to load-aware selection for this group. Default `false`.
+    pub enabled: bool,
+    /// Relative capacity per provider name (default `1.0`). Values must be
+    /// finite and greater than zero (validated at load time).
+    pub weights: std::collections::HashMap<String, f64>,
+}
+
 /// Model group configuration
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelGroup {
@@ -1132,6 +1148,9 @@ pub struct ModelGroup {
  /// Req 2.1). `None` = no group-level cap.
  #[serde(default)]
  pub max_output_tokens: Option<u32>,
+ /// Optional load-balancing override (ADR 0004). `None` = disabled.
+ #[serde(default)]
+ pub load_balancing: Option<LoadBalancingConfig>,
  pub models: Vec<ProviderModel>,
 }
 

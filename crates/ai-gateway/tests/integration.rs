@@ -67,6 +67,7 @@ fn test_config() -> Config {
             max_rate_limit_cooldown_seconds: None,
         }],
         model_groups: vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -1884,6 +1885,7 @@ fn streaming_failover_config(primary_uri: &str, backup_uri: &str) -> Config {
     };
     cfg.providers = vec![primary, backup];
     cfg.model_groups = vec![ModelGroup {
+        load_balancing: None,
         name: "gpt-4-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -2517,6 +2519,7 @@ fn relay_failover_config(primary_uri: &str, backup_uri: &str) -> Config {
     };
     cfg.providers = vec![primary, backup];
     cfg.model_groups = vec![ModelGroup {
+        load_balancing: None,
         name: "gpt-4-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
@@ -3202,6 +3205,7 @@ fn truncation_config(primary_uri: &str, backup_uri: &str, retry_on_truncation: b
     };
     cfg.providers = vec![primary, backup];
     cfg.model_groups = vec![ModelGroup {
+        load_balancing: None,
         name: "gpt-4-group".to_string(),
         version_fallback_enabled: false,
         compression: None,

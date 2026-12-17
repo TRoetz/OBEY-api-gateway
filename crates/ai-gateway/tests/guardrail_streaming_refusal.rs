@@ -101,6 +101,7 @@ fn two_provider_config(primary_uri: &str, backup_uri: &str, guardrails: Guardrai
             provider_named("backup", backup_uri),
         ],
         model_groups: vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,

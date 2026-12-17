@@ -394,7 +394,12 @@ true,
                 }
             },
         ));
+    // Live request registry (ADR 0004): shared between load-aware router
+    // selection and the dashboard's in-flight view.
+    let active_requests_registry =
+        Arc::new(crate::active_requests::ActiveRequestRegistry::new());
     let mut router = RequestRouter::new(config_arc.clone(), metrics.clone());
+    router.set_active_requests(active_requests_registry.clone());
     router.set_memory_system(memory_system.clone());
     router.set_compression_event_hub(compression_events.clone());
     // Model-deprecation state (model-deprecation-alerts, Task 5):
@@ -979,7 +984,7 @@ anchor,
             loop_detector,
             compression_events,
             memory_events,
-            active_requests: Arc::new(crate::active_requests::ActiveRequestRegistry::new()),
+            active_requests: active_requests_registry,
             onnx_assets: Arc::new(
                 crate::compression::assets::OnnxAssetManager::with_outbound_config(
                     config.security.outbound_fetch.clone(),
@@ -2205,6 +2210,12 @@ state.router.clear_circuit_breakers();
 state.router.clear_rate_limiters();
 state.router.clear_retry_budgets();
 state.router.clear_sticky_cache();
+    {
+        // ADR 0004: the sticky-cache TTL tracks whether any model group
+        // now has load balancing enabled (pinning rides the same cache).
+        let cfg = state.config.read().await;
+        state.router.sync_sticky_cache_ttl(&cfg);
+    }
 state.router.clear_http_clients();
 state.router.reset_web_search_coordinator().await;
 state.router.clear_model_capabilities();
@@ -2660,6 +2671,7 @@ mod tests {
                 max_rate_limit_cooldown_seconds: None,
             }],
             model_groups: vec![ModelGroup {
+                load_balancing: None,
                 name: "test-group".to_string(),
                 version_fallback_enabled: false,
                 memory: None,
@@ -3791,6 +3803,7 @@ assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
                            }
 
  model_groups.push(ModelGroup {
+ load_balancing: None,
  name: format!("group-{}", g),
  version_fallback_enabled: false,
  memory: None,
@@ -4407,6 +4420,7 @@ updates: Default::default(),
                                max_rate_limit_cooldown_seconds: None,
                            }],
  model_groups: vec![ModelGroup {
+ load_balancing: None,
  name: format!("group-{}", provider_suffix),
  version_fallback_enabled: false,
  memory: None,

@@ -1298,9 +1298,15 @@ pub struct Router {
     /// In-memory only — resets on process restart.
     degenerate_stream_combos: Arc<std::sync::RwLock<HashSet<String>>>,
     /// Prompt-cache sticky routing affinity (prefix hash → last successful
-    /// provider/model, TTL-bounded). Zero-TTL when cache-aware routing is
-    /// disabled, so lookups always miss (Req 1.4, prompt-cache-routing spec).
+    /// provider/model, TTL-bounded). Zero-TTL when neither cache-aware
+    /// routing, reasoning affinity, nor any load-balanced model group is
+    /// enabled, so lookups always miss (Req 1.4, prompt-cache-routing spec;
+    /// ADR 0004).
     sticky_cache: StickyCache,
+    /// Live request registry for load-aware routing (ADR 0004): per-provider
+    /// in-flight counts feed candidate ordering. `None` (tests, builders)
+    /// degrades LB selection to the plain priority/cost/latency order.
+    active_requests: Option<Arc<crate::active_requests::ActiveRequestRegistry>>,
     /// Provider-budget alert hook (budget-alerts-unified-webhooks, Task 5):
     /// threshold evaluation + `budget.reset` events for provider scopes.
     /// `None` until gateway startup wires it (built-once notifier); every
@@ -1701,10 +1707,17 @@ impl Router {
     fn sticky_cache_from_config(
         cache_aware_routing: &CacheAwareRouting,
         reasoning_compat: &reasoning_compat::ReasoningCompatConfig,
+        model_groups: &[ModelGroup],
     ) -> StickyCache {
         let affinity_enabled =
             reasoning_compat.enabled && reasoning_compat.conversation_model_affinity;
-        if (cache_aware_routing.enabled || affinity_enabled)
+        // ADR 0004: any model group with load balancing enabled also needs
+        // a live sticky cache — pinning is how LB keeps a conversation on
+        // one backend until that backend dies.
+        let lb_enabled = model_groups
+            .iter()
+            .any(|group| group.load_balancing.as_ref().is_some_and(|lb| lb.enabled));
+        if (cache_aware_routing.enabled || affinity_enabled || lb_enabled)
             && cache_aware_routing.stickiness_ttl_seconds > 0
         {
             StickyCache::new(Duration::from_secs(
@@ -1722,6 +1735,7 @@ impl Router {
             smart_routing_config,
             cache_aware_routing,
             reasoning_compat,
+            model_groups,
         ) = {
             let cfg = config.try_read().expect("config lock");
             (
@@ -1730,6 +1744,7 @@ impl Router {
                 cfg.smart_routing.clone(),
                 cfg.cache_aware_routing.clone(),
                 cfg.reasoning_compat.clone(),
+                cfg.model_groups.clone(),
             )
         };
         let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metrics);
@@ -1762,7 +1777,12 @@ impl Router {
             web_search_coordinator: Arc::new(crate::web_search::coordinator::WebSearchCoordinator::new()),
             xml_tool_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
             degenerate_stream_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
-            sticky_cache: Self::sticky_cache_from_config(&cache_aware_routing, &reasoning_compat),
+            sticky_cache: Self::sticky_cache_from_config(
+                &cache_aware_routing,
+                &reasoning_compat,
+                &model_groups,
+            ),
+            active_requests: None,
             provider_budget_alerts: None,
             copilot_manager: None,
             copilot_catalog: None,
@@ -1783,13 +1803,14 @@ impl Router {
         context_config: ContextConfig,
         metrics: Arc<crate::metrics::Metrics>,
     ) -> Self {
-        let (compression_config, smart_routing_config, cache_aware_routing, reasoning_compat) = {
+        let (compression_config, smart_routing_config, cache_aware_routing, reasoning_compat, model_groups) = {
             let cfg = config.try_read().expect("config lock");
             (
                 cfg.compression.clone(),
                 cfg.smart_routing.clone(),
                 cfg.cache_aware_routing.clone(),
                 cfg.reasoning_compat.clone(),
+                cfg.model_groups.clone(),
             )
         };
         let smart_router = Self::build_smart_router(smart_routing_config.clone(), &metrics);
@@ -1822,7 +1843,12 @@ impl Router {
             web_search_coordinator: Arc::new(crate::web_search::coordinator::WebSearchCoordinator::new()),
             xml_tool_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
             degenerate_stream_combos: Arc::new(std::sync::RwLock::new(HashSet::new())),
-            sticky_cache: Self::sticky_cache_from_config(&cache_aware_routing, &reasoning_compat),
+            sticky_cache: Self::sticky_cache_from_config(
+                &cache_aware_routing,
+                &reasoning_compat,
+                &model_groups,
+            ),
+            active_requests: None,
             provider_budget_alerts: None,
             copilot_manager: None,
             copilot_catalog: None,
@@ -2094,6 +2120,16 @@ pub async fn set_web_search_test_backend(
     /// Attach the hot-reloadable memory snapshot used after compression locks release.
     pub fn set_memory_system(&mut self, memory_system: Arc<RwLock<Option<Arc<MemorySystem>>>>) {
         self.memory_system = Some(memory_system);
+    }
+
+    /// Attach the live request registry for load-aware routing (ADR 0004).
+    /// Gateway startup wires the same `Arc` the dashboard reads; without it
+    /// LB selection degrades to the plain priority/cost/latency order.
+    pub fn set_active_requests(
+        &mut self,
+        registry: Arc<crate::active_requests::ActiveRequestRegistry>,
+    ) {
+        self.active_requests = Some(registry);
     }
 
     /// Atomically replaces the pipeline used by requests that start after reload.
@@ -2835,7 +2871,15 @@ pub async fn set_web_search_test_backend(
         // last served this conversation prefix to the head of the list.
         // Applied after `select_provider_order`'s health gates so an
         // unhealthy sticky provider falls through to normal routing.
-        self.promote_sticky_provider(request, &mut providers).await;
+        let sticky_promoted = self.promote_sticky_provider(request, &mut providers).await;
+        // ADR 0004: for LB-enabled groups without a healthy pin, order the
+        // tier candidates by effective load (in-flight / weight). The stable
+        // sort keeps the priority/cost/latency order among equal loads.
+        if !sticky_promoted {
+            if let Some(lb) = tier_group.load_balancing.as_ref().filter(|lb| lb.enabled) {
+                self.reorder_candidates_by_load(&mut providers, Some(lb));
+            }
+        }
 
         if !overflow.is_empty() {
             let mut overflow_group = model_group.clone();
@@ -3114,6 +3158,79 @@ let deprecation_ok = self
             && cache_cfg.stickiness_ttl_seconds > 0
     }
 
+    /// ADR 0004: sticky consult/record gate for `request`. True when the
+    /// cache-aware/affinity features are on (as [`Self::sticky_routing_enabled`]),
+    /// or when the request's model group opts into load balancing — with a
+    /// positive stickiness TTL either way (zero TTL disables pinning).
+    async fn sticky_active_for_request(&self, request: &OpenAIRequest) -> bool {
+        if self.sticky_routing_enabled().await {
+            return true;
+        }
+        let config = self.config.read().await;
+        if config.cache_aware_routing.stickiness_ttl_seconds <= 0 {
+            return false;
+        }
+        config.model_groups.iter().any(|group| {
+            (group.name == request.model
+                || group.models.iter().any(|m| m.model == request.model))
+                && group.load_balancing.as_ref().is_some_and(|lb| lb.enabled)
+        })
+    }
+
+    /// ADR 0004: stable-sort `providers` by effective load
+    /// (`in_flight(provider) / weight`) ascending. Ties keep the incoming
+    /// priority/cost/latency order. With no registry wired (tests) or no
+    /// in-flight requests the ordering is unchanged.
+    fn reorder_candidates_by_load(
+        &self,
+        providers: &mut Vec<ProviderModel>,
+        lb: Option<&crate::config::LoadBalancingConfig>,
+    ) {
+        let Some(registry) = &self.active_requests else {
+            return;
+        };
+        let in_flight = registry.in_flight_by_provider();
+        if in_flight.is_empty() {
+            return;
+        }
+        let weight_of = |provider: &str| -> f64 {
+            lb.and_then(|lb| lb.weights.get(provider))
+                .copied()
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(1.0)
+        };
+        let load_of = |pm: &ProviderModel| -> f64 {
+            let count = in_flight.get(&pm.provider).copied().unwrap_or(0) as f64;
+            count / weight_of(&pm.provider)
+        };
+        providers.sort_by(|a, b| {
+            load_of(a)
+                .partial_cmp(&load_of(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    /// ADR 0004: re-derive the sticky-cache TTL after a config hot-reload.
+    /// Any model group with load balancing enabled keeps prefix pinning
+    /// live alongside cache-aware routing / reasoning affinity.
+    pub fn sync_sticky_cache_ttl(&self, config: &Config) {
+        let cache_cfg = &config.cache_aware_routing;
+        let affinity_enabled = config.reasoning_compat.enabled
+            && config.reasoning_compat.conversation_model_affinity;
+        let lb_enabled = config
+            .model_groups
+            .iter()
+            .any(|group| group.load_balancing.as_ref().is_some_and(|lb| lb.enabled));
+        let ttl = if (cache_cfg.enabled || affinity_enabled || lb_enabled)
+            && cache_cfg.stickiness_ttl_seconds > 0
+        {
+            Duration::from_secs(cache_cfg.stickiness_ttl_seconds)
+        } else {
+            Duration::ZERO
+        };
+        self.sticky_cache.set_ttl(ttl);
+    }
+
     /// Promotes the sticky provider for `request`'s conversation prefix to
     /// the head of `candidates` (Req 1.2).
     ///
@@ -3129,17 +3246,17 @@ let deprecation_ok = self
         &self,
         request: &OpenAIRequest,
         candidates: &mut Vec<ProviderModel>,
-    ) {
-        if !self.sticky_routing_enabled().await {
+    ) -> bool {
+        if !self.sticky_active_for_request(request).await {
             debug!(reason = "disabled", "sticky_skipped");
-            return;
+            return false;
         }
         let prefix_hash = StickyCache::compute_prefix_hash(request);
         // `get` lazily evicts expired entries, so an expired affinity is
         // indistinguishable from a miss here.
         let Some(entry) = self.sticky_cache.get(prefix_hash) else {
             debug!(prefix_hash, reason = "miss", "sticky_skipped");
-            return;
+            return false;
         };
         let Some(index) = candidates
             .iter()
@@ -3151,7 +3268,7 @@ let deprecation_ok = self
                 reason = "not-in-candidates",
                 "sticky_skipped"
             );
-            return;
+            return false;
         };
         if index > 0 {
             let promoted = candidates.remove(index);
@@ -3165,6 +3282,7 @@ let deprecation_ok = self
                 entry.last_success_usage.map(|u| u.cache_read_input_tokens),
             "sticky_promoted"
         );
+        true
     }
 
     /// Upserts the sticky-routing affinity entry after a successful
@@ -3187,7 +3305,7 @@ let deprecation_ok = self
         model: &str,
         usage: &Usage,
     ) {
-        if !self.sticky_routing_enabled().await {
+        if !self.sticky_active_for_request(request).await {
             return;
         }
         let prefix_hash = StickyCache::compute_prefix_hash(request);
@@ -12735,6 +12853,7 @@ pub async fn route_request_pinned(
             })
         };
         let group = group.unwrap_or_else(|| ModelGroup {
+            load_balancing: None,
             name: format!("{provider}/{model}"),
             version_fallback_enabled: false,
             compression: None,
@@ -16833,6 +16952,7 @@ updates: Default::default(),
             structured_output: None,
             memory: None,
             max_output_tokens: None,
+            load_balancing: None,
             models,
         }
     }
@@ -21049,6 +21169,112 @@ extra: Default::default(),
             .unwrap();
     }
 
+    // -------------------------------------------------------------------------
+    // ADR 0004: load-aware sticky routing — effective-load candidate ordering
+    // -------------------------------------------------------------------------
+
+    fn lb_info(trace: &str, provider: &str) -> crate::active_requests::ActiveRequestInfo {
+        use crate::active_requests::{ActivePhase, ActiveRequestInfo, RequestKind};
+        ActiveRequestInfo {
+            trace_id: trace.to_string(),
+            requested_model: "m".to_string(),
+            model_group: None,
+            provider: Some(provider.to_string()),
+            model: None,
+            attempt: 0,
+            phase: ActivePhase::Primary,
+            stall_reason: None,
+            last_error: None,
+            virtual_key_id: None,
+            started_at_ms: 0,
+            kind: RequestKind::Chat,
+            origin: None,
+            smart_routing_logged: false,
+            failed_attempts: Vec::new(),
+            attempt_rows_total: 0,
+            rate_limit_wait_done: false,
+            outcome_logged: false,
+            breaker_skips_recorded: false,
+            reasoning_relay: None,
+        }
+    }
+
+    fn lb_registry(
+        counts: &[(&str, usize)],
+    ) -> Arc<crate::active_requests::ActiveRequestRegistry> {
+        let registry = Arc::new(crate::active_requests::ActiveRequestRegistry::new());
+        for (provider, count) in counts {
+            for i in 0..*count {
+                registry.register(lb_info(&format!("lb-{provider}-{i}"), provider));
+            }
+        }
+        registry
+    }
+
+    fn lb_cfg(weights: &[(&str, f64)]) -> crate::config::LoadBalancingConfig {
+        crate::config::LoadBalancingConfig {
+            enabled: true,
+            weights: weights
+                .iter()
+                .map(|(k, v)| (k.to_string(), *v))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn reorder_candidates_by_load_prefers_idle_backend() {
+        let mut router = Router::new(Arc::new(RwLock::new(create_test_config())), test_metrics());
+        router.set_active_requests(lb_registry(&[("busy", 3)]));
+        let mut candidates = vec![test_model("busy", 1), test_model("idle", 2)];
+        let lb = lb_cfg(&[]);
+        router.reorder_candidates_by_load(&mut candidates, Some(&lb));
+        assert_eq!(candidates[0].provider, "idle");
+        assert_eq!(candidates[1].provider, "busy");
+    }
+
+    #[test]
+    fn reorder_candidates_by_load_respects_weights() {
+        let mut router = Router::new(Arc::new(RwLock::new(create_test_config())), test_metrics());
+        // "weak": 1 in-flight / weight 0.5 = effective 2.0; "strong": 3 /
+        // weight 2.0 = effective 1.5 — "strong" wins despite more raw load.
+        router.set_active_requests(lb_registry(&[("weak", 1), ("strong", 3)]));
+        let mut candidates = vec![test_model("weak", 1), test_model("strong", 2)];
+        let lb = lb_cfg(&[("weak", 0.5), ("strong", 2.0)]);
+        router.reorder_candidates_by_load(&mut candidates, Some(&lb));
+        assert_eq!(candidates[0].provider, "strong");
+        assert_eq!(candidates[1].provider, "weak");
+    }
+
+    #[test]
+    fn reorder_candidates_by_load_is_noop_without_load_signal() {
+        let lb = lb_cfg(&[]);
+        // No registry wired (unit-test default): ordering untouched.
+        let router = Router::new(Arc::new(RwLock::new(create_test_config())), test_metrics());
+        let mut candidates = vec![test_model("b", 1), test_model("a", 2)];
+        router.reorder_candidates_by_load(&mut candidates, Some(&lb));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|m| m.provider.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"]
+        );
+        // Registry wired but idle: ordering untouched.
+        let mut router = Router::new(Arc::new(RwLock::new(create_test_config())), test_metrics());
+        router.set_active_requests(Arc::new(
+            crate::active_requests::ActiveRequestRegistry::new(),
+        ));
+        let mut candidates = vec![test_model("b", 1), test_model("a", 2)];
+        router.reorder_candidates_by_load(&mut candidates, Some(&lb));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|m| m.provider.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"]
+        );
+    }
+
     #[tokio::test]
     async fn in_flight_handle_reflects_failover_to_second_provider() {
         use crate::active_requests::ActiveRequestInfo;
@@ -21224,7 +21450,7 @@ extra: Default::default(),
             structured_output: None,
             memory: None,
             max_output_tokens: None,
-
+            load_balancing: None,
             models: vec![ProviderModel {
                 provider: "openai".to_string(),
                 model: "gpt-4".to_string(),
@@ -21267,6 +21493,7 @@ extra: Default::default(),
     async fn test_select_provider_order_by_priority() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -21330,6 +21557,7 @@ extra: Default::default(),
     async fn test_select_provider_order_by_cost() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -21393,6 +21621,7 @@ extra: Default::default(),
     async fn test_select_provider_order_by_latency() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -21873,6 +22102,7 @@ extra: Default::default(),
     async fn test_version_fallback_sorting() {
         let mut config = create_test_config();
         config.model_groups = vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: true,
             compression: None,
@@ -22124,6 +22354,7 @@ extra: Default::default(),
             replacement_model: None,
         }];
         config.model_groups = vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -24245,6 +24476,7 @@ mod property_tests {
             prop::collection::vec(provider_model_strategy(), 1..10),
         )
             .prop_map(|(name, version_fallback, models)| ModelGroup {
+                load_balancing: None,
                 name,
                 version_fallback_enabled: version_fallback,
                 compression: None,
@@ -24391,6 +24623,7 @@ mod property_tests {
     fn test_model_group_validation_missing_fields() {
         // Test with empty provider
         let invalid_group = ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -24428,6 +24661,7 @@ mod property_tests {
 
         // Test with empty model
         let invalid_group2 = ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -24998,6 +25232,7 @@ fn test_request_output_cap_task_local_scoped() {
         config.providers = vec![make_provider("primary"), make_provider("backup")];
 
         let group = ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,

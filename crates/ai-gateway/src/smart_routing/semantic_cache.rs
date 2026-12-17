@@ -1129,6 +1129,7 @@ mod tests {
 
     fn model_group() -> ModelGroup {
         ModelGroup {
+            load_balancing: None,
             name: "logical-group".to_owned(),
             version_fallback_enabled: false,
             compression: None,

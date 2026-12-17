@@ -110,6 +110,7 @@ fn base_config(base_url: &str) -> Config {
         cors: CorsConfig::default(),
         providers: vec![provider(base_url)],
         model_groups: vec![ModelGroup {
+            load_balancing: None,
             name: "test-group".to_string(),
             version_fallback_enabled: false,
             compression: None,

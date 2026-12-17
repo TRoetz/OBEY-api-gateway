@@ -114,6 +114,7 @@ pub fn budget_test_config(
             memory: None,
         }],
         model_groups: vec![ModelGroup {
+            load_balancing: None,
             name: "budget-group".to_string(),
             version_fallback_enabled: false,
             compression: None,
@@ -411,6 +412,7 @@ pub fn webhook_expensive_model() -> ProviderModel {
 /// `budget-group` (both files previously duplicated this builder).
 pub fn webhook_with_expensive_group(config: &mut Config) {
  config.model_groups = vec![ModelGroup {
+ load_balancing: None,
  name: "budget-group".to_string(),
  version_fallback_enabled: false,
  compression: None,

@@ -171,6 +171,7 @@ fn base_config(provider_uri: &str) -> Config {
             max_rate_limit_cooldown_seconds: None,
         }],
         model_groups: vec![ModelGroup {
+            load_balancing: None,
             name: "structured-group".to_string(),
             version_fallback_enabled: false,
             compression: None,

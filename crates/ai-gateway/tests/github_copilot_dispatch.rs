@@ -149,6 +149,7 @@ fn test_model_named(provider: &str, model: &str, priority: u32) -> ProviderModel
 
 fn test_group(models: Vec<ProviderModel>) -> ModelGroup {
     ModelGroup {
+        load_balancing: None,
         name: "test-group".to_string(),
         version_fallback_enabled: false,
         compression: None,
